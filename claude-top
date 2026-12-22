@@ -1,0 +1,580 @@
+#!/usr/bin/python3 -I
+"""Live monitor of Claude Code usage limits and sessions.
+
+Claude Code runs `claude-top collect` as its status line command. The collector
+stores one JSON record per session in a shared directory; `claude-top` reads
+those records and displays them.
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+import unicodedata
+
+# Percent used at which a value changes color.
+LIMIT_YELLOW = 60
+LIMIT_RED = 80
+CONTEXT_YELLOW = 40
+CONTEXT_RED = 70
+
+REFRESH_SECONDS = 10
+SPIN_SECONDS = 0.5
+# A session counts as active this long after its last observed change.
+ACTIVE_SECONDS = 30
+# Claude Code reports every 10 seconds, so this is two reporting intervals.
+LOST_SECONDS = 20
+HIDE_SECONDS = 20 * 60
+# Hidden records are kept because they may hold the latest weekly limit.
+DELETE_SECONDS = 8 * 24 * 3600
+# Reports of the same window may differ slightly in their reset time.
+SAME_WINDOW_SECONDS = 120
+
+DEFAULT_DATA_DIR = "/run/claude-top"
+WINDOWS = (("five_hour", "Limit"), ("seven_day", "Week"))
+BAR_WIDTH = 20
+SPINNER = "|/-\\"
+MAX_SESSION_WIDTH = 48
+MIN_SESSION_WIDTH = 12
+MIN_DIR_WIDTH = 8
+
+HELP = (
+    ("Keys", (
+        ("h", "show or close this help"),
+        ("q, Esc, Ctrl-C", "quit (Esc closes help first)"),
+    )),
+    ("Commands", (
+        ("claude-top", "live monitor"),
+        ("claude-top --once", "print one snapshot and exit"),
+        ("claude-top --help", "show command-line help"),
+    )),
+)
+
+ANSI = {"green": "32", "yellow": "33", "red": "31", "bold": "1", "dim": "2"}
+
+
+def data_dir():
+    return os.environ.get("CLAUDE_TOP_DIR") or DEFAULT_DATA_DIR
+
+
+# --- Values -----------------------------------------------------------------
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def as_text(value):
+    """Return a single-line string safe to print to a terminal."""
+    if not isinstance(value, str):
+        return ""
+    visible = "".join(
+        " " if unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") else c for c in value
+    )
+    return " ".join(visible.split())
+
+
+def rounded(percent):
+    return int(percent + 0.5)
+
+
+def level_color(percent, yellow, red):
+    # Compare what is displayed, so that a printed "60%" is never green.
+    shown = rounded(percent)
+    return "red" if shown >= red else "yellow" if shown >= yellow else "green"
+
+
+def limit_color(percent):
+    return level_color(percent, LIMIT_YELLOW, LIMIT_RED)
+
+
+def context_color(percent):
+    return level_color(percent, CONTEXT_YELLOW, CONTEXT_RED)
+
+
+def format_remaining(seconds):
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "<1m"
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    if days:
+        return f"{days}d {hours}h"
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m"
+
+
+def char_width(char):
+    if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
+def text_width(text):
+    return sum(map(char_width, text))
+
+
+def clip(text, width):
+    """Shorten text to at most width terminal columns."""
+    if text_width(text) <= width:
+        return text
+    if width < 1:
+        return ""
+    result, used = "", 0
+    for char in text:
+        used += char_width(char)
+        if used > width - 1:
+            break
+        result += char
+    return result + "…"
+
+
+def clip_left(text, width):
+    """Shorten text from the start, keeping its end."""
+    return clip(text[::-1], width)[::-1]
+
+
+def pad(text, width):
+    return text + " " * (width - text_width(text))
+
+
+# --- Records ----------------------------------------------------------------
+
+
+def parse_limits(raw):
+    limits = {}
+    for key, _ in WINDOWS:
+        window = as_dict(as_dict(raw).get(key))
+        percent = as_number(window.get("used_percentage"))
+        resets_at = as_number(window.get("resets_at"))
+        if percent is not None and resets_at is not None:
+            limits[key] = {"used_percentage": percent, "resets_at": resets_at}
+    return limits
+
+
+def build_record(payload, previous, now):
+    """Convert a status line payload to a stored record.
+
+    previous is the session's last record or None. It supplies the times of the
+    last changes, and limits that Claude Code does not report after a resume.
+    """
+    context = as_dict(payload.get("context_window"))
+    activity = [
+        payload.get("prompt_id"),
+        as_dict(payload.get("cost")).get("total_api_duration_ms"),
+        context.get("total_input_tokens"),
+        context.get("total_output_tokens"),
+    ]
+    active_at = 0
+    old_limits = {}
+    if previous:
+        changed = previous.get("activity") != activity
+        active_at = now if changed else as_number(previous.get("active_at")) or 0
+        old_limits = as_dict(previous.get("limits"))
+
+    limits = {}
+    for key, window in parse_limits(payload.get("rate_limits")).items():
+        old = as_dict(old_limits.get(key))
+        same = all(old.get(field) == window[field] for field in window)
+        changed_at = (as_number(old.get("changed_at")) if same else None) or now
+        limits[key] = {**window, "changed_at": changed_at}
+
+    workspace = as_dict(payload.get("workspace"))
+    model = as_dict(payload.get("model"))
+    return {
+        "session_id": payload["session_id"],
+        "session_name": as_text(payload.get("session_name")),
+        "model": as_text(model.get("display_name")) or as_text(model.get("id")),
+        "effort": as_text(as_dict(payload.get("effort")).get("level")),
+        "context": as_number(context.get("used_percentage")),
+        "dir": as_text(workspace.get("current_dir")) or as_text(payload.get("cwd")),
+        "limits": {**old_limits, **limits},
+        "activity": activity,
+        "active_at": active_at,
+        "seen_at": now,
+    }
+
+
+def record_path(directory, session_id):
+    return os.path.join(directory, session_id + ".json")
+
+
+def load_record(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            record = json.load(file)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or as_number(record.get("seen_at")) is None:
+        return None
+    return record
+
+
+def load_records(directory):
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    paths = (os.path.join(directory, name) for name in names if name.endswith(".json"))
+    return [record for record in map(load_record, paths) if record]
+
+
+def save_record(directory, record):
+    """Write a record atomically, readable by all users."""
+    path = record_path(directory, record["session_id"])
+    temporary = path + ".tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, 0o644)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        os.fchmod(file.fileno(), 0o644)
+        json.dump(record, file)
+    os.replace(temporary, path)
+
+
+def delete_old_files(directory, now):
+    """Delete the current user's expired files."""
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.endswith((".json", ".json.tmp")):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if info.st_uid == os.getuid() and now - info.st_mtime > DELETE_SECONDS:
+                    os.unlink(entry.path)
+            except FileNotFoundError:
+                pass
+
+
+def merge_limits(records, now):
+    """Return the current account-wide limits, by window key.
+
+    An idle session keeps reporting old numbers, so the newest window wins and,
+    within it, the value that changed last.
+    """
+    merged = {}
+    for key, _ in WINDOWS:
+        candidates = []
+        for record in records:
+            stored = as_dict(as_dict(record.get("limits")).get(key))
+            window = parse_limits({key: stored}).get(key)
+            if window and window["resets_at"] > now:
+                window["changed_at"] = as_number(stored.get("changed_at")) or 0
+                candidates.append(window)
+        if candidates:
+            latest_reset = max(window["resets_at"] for window in candidates)
+            merged[key] = max(
+                (w for w in candidates if latest_reset - w["resets_at"] <= SAME_WINDOW_SECONDS),
+                key=lambda w: (w["changed_at"], w["used_percentage"]),
+            )
+    return merged
+
+
+def session_state(record, now):
+    if now - record["seen_at"] > LOST_SECONDS:
+        return "LOST"
+    if now - (as_number(record.get("active_at")) or 0) <= ACTIVE_SECONDS:
+        return "ACTIVE"
+    return "IDLE"
+
+
+# --- Status line ------------------------------------------------------------
+
+
+def paint(text, style):
+    return f"\033[{ANSI[style]}m{text}\033[0m" if style else text
+
+
+def status_line(record, limits, now, width):
+    """Return the colored status line, dropping details that do not fit."""
+
+    def build(with_reset, with_context):
+        parts = []
+        if record["effort"]:
+            parts.append([(f"Effort: {record['effort']}", None)])
+        if with_context and record["context"] is not None:
+            percent = record["context"]
+            parts.append([("Context: ", None), (f"{rounded(percent)}%", context_color(percent))])
+        for key, label in WINDOWS:
+            window = limits.get(key)
+            if not window:
+                parts.append([(f"{label}: --", None)])
+                continue
+            percent = window["used_percentage"]
+            part = [(f"{label}: ", None), (f"{rounded(percent)}%", limit_color(percent))]
+            if with_reset and key == "five_hour":
+                part.append((f", resets in {format_remaining(window['resets_at'] - now)}", None))
+            parts.append(part)
+        segments = []
+        for part in parts:
+            if segments:
+                segments.append((" | ", None))
+            segments.extend(part)
+        return segments
+
+    for options in ((True, True), (False, True), (False, False)):
+        segments = build(*options)
+        if width is None or sum(text_width(text) for text, _ in segments) <= width:
+            break
+    return "".join(paint(text, style) for text, style in segments)
+
+
+def collect(stream, now):
+    """Store the payload from stream and return the status line to print."""
+    payload = json.load(stream)
+    session_id = as_dict(payload).get("session_id")
+    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+        raise ValueError("missing or invalid session_id")
+
+    directory = data_dir()
+    record = build_record(payload, load_record(record_path(directory, session_id)), now)
+    try:
+        save_record(directory, record)
+        delete_old_files(directory, now)
+    except OSError as error:
+        print(f"claude-top: cannot store session data: {error}", file=sys.stderr)
+
+    others = [r for r in load_records(directory) if r.get("session_id") != session_id]
+    columns = os.environ.get("COLUMNS", "")
+    # Claude Code needs four columns for its own spacing.
+    width = int(columns) - 4 if columns.isdecimal() else None
+    return status_line(record, merge_limits([record, *others], now), now, width)
+
+
+def run_collect():
+    # Claude Code blanks the status line on a non-zero exit, so never fail.
+    try:
+        print(collect(sys.stdin, time.time()))
+    except Exception as error:
+        print(f"claude-top: {error}", file=sys.stderr)
+        print("claude-top: no data")
+    return 0
+
+
+# --- Monitor ----------------------------------------------------------------
+
+
+def signal_line(records, now, width):
+    """Return the title and, mid-screen, a sign of whether sessions are reporting."""
+    receiving = any(now - record["seen_at"] <= LOST_SECONDS for record in records)
+    text, style = ("", "green") if receiving else (" no active data", "yellow")
+    title = "claude-top"
+    column = max(len(title) + 2, min(width // 2, width - len(SPINNER[0] + text)))
+    return [(title.ljust(column), "bold"), (SPINNER[0], style), (text, style)]
+
+
+def limit_lines(limits, now):
+    label_width = max(len(label) for _, label in WINDOWS)
+    lines = []
+    for key, label in WINDOWS:
+        window = limits.get(key)
+        name = (label.ljust(label_width) + "  ", "bold")
+        if not window:
+            lines.append([name, ("waiting for first response", "dim")])
+            continue
+        percent = window["used_percentage"]
+        color = limit_color(percent)
+        filled = max(0, min(BAR_WIDTH, rounded(percent * BAR_WIDTH / 100)))
+        lines.append([
+            name,
+            ("[", None),
+            ("█" * filled, color),
+            ("░" * (BAR_WIDTH - filled), "dim"),
+            ("]", None),
+            (f" {rounded(percent):>3}%", color),
+            (f"   resets in {format_remaining(window['resets_at'] - now)}", None),
+        ])
+    return lines
+
+
+def session_lines(records, now, width):
+    rows = []
+    for record in records:
+        if now - record["seen_at"] > HIDE_SECONDS:
+            continue
+        context = as_number(record.get("context"))
+        rows.append((
+            session_state(record, now),
+            as_text(record.get("session_name")) or as_text(record.get("session_id"))[:8] or "-",
+            as_text(record.get("model")) or "-",
+            as_text(record.get("effort")) or "-",
+            "-" if context is None else f"{rounded(context)}%",
+            as_text(record.get("dir")) or "-",
+            None if context is None else context_color(context),
+        ))
+    if not rows:
+        return [[("No Claude Code sessions", "dim")]]
+
+    order = ("ACTIVE", "IDLE", "LOST")
+    rows.sort(key=lambda row: (order.index(row[0]), row[1].casefold(), row[5]))
+    titles = ("STATE", "SESSION", "MODEL", "EFFORT", "CONTEXT")
+    widths = [max(text_width(row[i]) for row in [titles, *rows]) for i in range(len(titles))]
+    widths[0] = max(map(len, order))
+    # On a narrow terminal the session name gives way to the other columns.
+    others = sum(widths) - widths[1] + 2 * len(widths) + MIN_DIR_WIDTH
+    widths[1] = min(widths[1], MAX_SESSION_WIDTH, max(MIN_SESSION_WIDTH, width - others))
+    dir_width = max(MIN_DIR_WIDTH, width - sum(widths) - 2 * len(widths))
+
+    header = "  ".join(pad(title, w) for title, w in zip(titles, widths)) + "  DIR"
+    lines = [[(header, "bold")]]
+    for row in rows:
+        cells = [pad(clip(cell, w), w) + "  " for cell, w in zip(row, widths)]
+        row_style = "dim" if row[0] == "LOST" else None
+        state_style = "green" if row[0] == "ACTIVE" else row_style
+        lines.append([
+            (cells[0], state_style),
+            ("".join(cells[1:4]), row_style),
+            (cells[4], row_style or row[6]),
+            (clip_left(row[5], dir_width), row_style),
+        ])
+    return lines
+
+
+def screen_lines(directory, now, width):
+    """Return the whole screen as lines of (text, style) segments."""
+    if not os.path.isdir(directory):
+        return [[(f"{directory} does not exist: claude-top is not fully installed", "red")]]
+    records = load_records(directory)
+    return [
+        signal_line(records, now, width),
+        [],
+        *limit_lines(merge_limits(records, now), now),
+        [],
+        *session_lines(records, now, width),
+    ]
+
+
+def help_lines():
+    name_width = max(len(name) for _, entries in HELP for name, _ in entries)
+    lines = [[("claude-top help", "bold")]]
+    for title, entries in HELP:
+        lines += [[], [(title, "bold")]]
+        lines += [[(f"  {name.ljust(name_width)}  {text}", None)] for name, text in entries]
+    return lines
+
+
+def fit_line(segments, width):
+    """Cut a line of segments to width columns."""
+    result = []
+    for text, style in segments:
+        text = clip(text, width)
+        width -= text_width(text)
+        result.append((text, style))
+        if width <= 0:
+            break
+    return result
+
+
+def run_once():
+    width = shutil.get_terminal_size().columns
+    colored = sys.stdout.isatty()
+    for line in screen_lines(data_dir(), time.time(), width):
+        if colored:
+            line = fit_line(line, width)
+        print("".join(paint(text, style if colored else None) for text, style in line))
+    return 0
+
+
+def run_monitor():
+    import curses
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    def draw(screen, styles, lines, spinner):
+        height, width = screen.getmaxyx()
+        if len(lines) > height:
+            hidden = len(lines) - height + 1
+            lines = lines[: height - 1] + [[(f"… {hidden} more", "dim")]]
+        screen.erase()
+        for y, line in enumerate(lines):
+            x = 0
+            for text, style in fit_line(line, width - 1):
+                text = spinner if text == SPINNER[0] else text
+                screen.addstr(y, x, text, styles.get(style, 0))
+                x += text_width(text)
+        screen.refresh()
+
+    def loop(screen):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        styles = {"bold": curses.A_BOLD, "dim": curses.A_DIM}
+        if curses.has_colors():
+            curses.use_default_colors()
+            colors = (("green", curses.COLOR_GREEN), ("yellow", curses.COLOR_YELLOW),
+                      ("red", curses.COLOR_RED))
+            for number, (name, color) in enumerate(colors, 1):
+                curses.init_pair(number, color, -1)
+                styles[name] = curses.color_pair(number)
+        lines = []
+        help_open = False
+        next_refresh = 0
+        while True:
+            now = time.monotonic()
+            if now >= next_refresh:
+                # The last column stays empty: writing the bottom-right cell is an error.
+                lines = screen_lines(data_dir(), time.time(), screen.getmaxyx()[1] - 1)
+                next_refresh = now + REFRESH_SECONDS
+            # The spinner shows that the monitor itself is running.
+            spinner = SPINNER[int(now / SPIN_SECONDS) % len(SPINNER)]
+            draw(screen, styles, help_lines() if help_open else lines, spinner)
+            screen.timeout(math.ceil((SPIN_SECONDS - now % SPIN_SECONDS) * 1000))
+            key = screen.getch()
+            if key in (ord("h"), ord("H")):
+                help_open = not help_open
+            elif key == 27 and help_open:
+                help_open = False
+            elif key in (ord("q"), ord("Q"), 27):
+                return
+            if key == curses.KEY_RESIZE:
+                next_refresh = 0
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    # Without this, curses waits a second to tell Esc from an arrow key.
+    curses.set_escdelay(25)
+    try:
+        curses.wrapper(loop)
+    except KeyboardInterrupt:
+        pass
+    except curses.error as error:
+        print(f"claude-top: terminal error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="claude-top", description="Live monitor of Claude Code usage limits and sessions."
+    )
+    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    parser.add_argument(
+        "command", nargs="?", choices=["collect"],
+        help="collect: store status line data from stdin (run by Claude Code)",
+    )
+    arguments = parser.parse_args()
+    if arguments.command == "collect":
+        return run_collect()
+    if arguments.once:
+        return run_once()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        parser.error("not a terminal; use --once")
+    return run_monitor()
+
+
+if __name__ == "__main__":
+    import locale
+
+    locale.setlocale(locale.LC_ALL, "")
+    sys.exit(main())
