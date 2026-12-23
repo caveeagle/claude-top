@@ -16,6 +16,16 @@ ACTIVE  fix-parser  Opus   high    23%      /home/user/project
 `Limit` is the 5-hour limit and `Week` the 7-day limit. Percentages show how
 much is used.
 
+## Requirements
+
+- Linux with systemd
+- Python 3.9 or later
+- Claude Code signed in with a Claude subscription (Pro, Max or Ultra)
+
+For now, only subscription limits are supported: with other kinds of access,
+such as an API key, sessions are shown but limits are not. A universal version
+is planned.
+
 ## Usage
 
 - `claude-top`: live view, refreshed every 10 seconds. Press `h` for help;
@@ -53,8 +63,6 @@ Lost sessions disappear 20 minutes after their last report.
 - Every local user can read session names and directories.
 
 ## Install
-
-Requires Python 3.9 or later and systemd.
 
 ```bash
 git clone https://github.com/caveeagle/claude-top.git
