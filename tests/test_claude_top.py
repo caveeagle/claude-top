@@ -84,7 +84,7 @@ class StatusLineTest(DirectoryTest):
         empty = {"session_id": "y", "effort": None, "rate_limits": None,
                  "context_window": {"used_percentage": None}}
         self.assertEqual(self.collect(empty), "Limit: -- | Week: --")
-        self.assertIn("waiting for first response", self.screen())
+        self.assertIn("waiting for next response", self.screen())
 
     def test_new_session_shows_limits_of_others(self):
         self.collect(payload())
@@ -222,6 +222,17 @@ class DisplayTest(DirectoryTest):
         self.assertEqual(self.screen(width=100).splitlines()[0].index("|"), 50)
         self.assertIn("| no active data", self.screen(NOW + 60, width=30).splitlines()[0])
 
+    def test_help_hint_gives_way_to_the_signal(self):
+        def title(width):
+            line = app.screen_lines(self.dir, NOW, width, app.HELP_HINT)[0]
+            return "".join(text for text, _ in line)
+
+        signal = "| no active data"
+        self.assertEqual(title(80), "claude-top".ljust(40) + signal + "h: help".rjust(24))
+        self.assertEqual(title(50), "claude-top".ljust(25) + signal + "  h: help")
+        self.assertEqual(title(49), "claude-top".ljust(24) + signal + "  h: help")
+        self.assertEqual(title(48), "claude-top".ljust(24) + signal)
+
     def test_lines_fit_any_width(self):
         self.collect(payload())
         for width in range(1, 120):
@@ -245,6 +256,16 @@ class CommandTest(DirectoryTest):
         self.assertIn("fix-parser", result.stdout)
         self.assertIn("41%", result.stdout)
         self.assertNotIn("\033", result.stdout)
+
+    def test_uninstalled_locale(self):
+        os.environ["LC_ALL"] = "xx_XX.UTF-8"
+        data = json.dumps(payload(session_name="парсер"), ensure_ascii=False)
+        for arguments, expected in ((["collect"], "Limit: "), (["--once"], "парсер")):
+            with self.subTest(arguments):
+                result = subprocess.run([SCRIPT, *arguments], input=data, capture_output=True,
+                                        encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
 
 
 if __name__ == "__main__":

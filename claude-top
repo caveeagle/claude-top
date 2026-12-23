@@ -8,6 +8,7 @@ those records and displays them.
 
 import argparse
 import json
+import locale
 import math
 import os
 import re
@@ -54,6 +55,8 @@ HELP = (
         ("claude-top --help", "show command-line help"),
     )),
 )
+
+HELP_HINT = "h: help"
 
 ANSI = {"green": "32", "yellow": "33", "red": "31", "bold": "1", "dim": "2"}
 
@@ -363,13 +366,17 @@ def run_collect():
 # --- Monitor ----------------------------------------------------------------
 
 
-def signal_line(records, now, width):
-    """Return the title and, mid-screen, a sign of whether sessions are reporting."""
+def signal_line(records, now, width, hint):
+    """Return the title, a mid-screen sign of whether sessions report, and the hint."""
     receiving = any(now - record["seen_at"] <= LOST_SECONDS for record in records)
     text, style = ("", "green") if receiving else (" no active data", "yellow")
     title = "claude-top"
     column = max(len(title) + 2, min(width // 2, width - len(SPINNER[0] + text)))
-    return [(title.ljust(column), "bold"), (SPINNER[0], style), (text, style)]
+    line = [(title.ljust(column), "bold"), (SPINNER[0], style), (text, style)]
+    free = width - column - len(SPINNER[0] + text)
+    if hint and free >= len(hint) + 2:
+        line.append((hint.rjust(free), "dim"))
+    return line
 
 
 def limit_lines(limits, now):
@@ -379,7 +386,7 @@ def limit_lines(limits, now):
         window = limits.get(key)
         name = (label.ljust(label_width) + "  ", "bold")
         if not window:
-            lines.append([name, ("waiting for first response", "dim")])
+            lines.append([name, ("waiting for next response", "dim")])
             continue
         percent = window["used_percentage"]
         color = limit_color(percent)
@@ -439,13 +446,13 @@ def session_lines(records, now, width):
     return lines
 
 
-def screen_lines(directory, now, width):
+def screen_lines(directory, now, width, hint=""):
     """Return the whole screen as lines of (text, style) segments."""
     if not os.path.isdir(directory):
         return [[(f"{directory} does not exist: claude-top is not fully installed", "red")]]
     records = load_records(directory)
     return [
-        signal_line(records, now, width),
+        signal_line(records, now, width, hint),
         [],
         *limit_lines(merge_limits(records, now), now),
         [],
@@ -524,7 +531,7 @@ def run_monitor():
             now = time.monotonic()
             if now >= next_refresh:
                 # The last column stays empty: writing the bottom-right cell is an error.
-                lines = screen_lines(data_dir(), time.time(), screen.getmaxyx()[1] - 1)
+                lines = screen_lines(data_dir(), time.time(), screen.getmaxyx()[1] - 1, HELP_HINT)
                 next_refresh = now + REFRESH_SECONDS
             # The spinner shows that the monitor itself is running.
             spinner = SPINNER[int(now / SPIN_SECONDS) % len(SPINNER)]
@@ -554,9 +561,22 @@ def run_monitor():
     return 0
 
 
+def set_locale():
+    """Use the terminal's locale, or a UTF-8 one if it is not installed."""
+    for name in ("", "C.UTF-8"):
+        try:
+            locale.setlocale(locale.LC_ALL, name)
+            return
+        except locale.Error:
+            pass
+
+
 def main():
+    set_locale()
     parser = argparse.ArgumentParser(
-        prog="claude-top", description="Live monitor of Claude Code usage limits and sessions."
+        prog="claude-top",
+        description="Live monitor of Claude Code usage limits and sessions.",
+        epilog="Keys in the monitor: h for help; q, Esc or Ctrl-C to quit.",
     )
     parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
     parser.add_argument(
@@ -574,7 +594,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import locale
-
-    locale.setlocale(locale.LC_ALL, "")
     sys.exit(main())
