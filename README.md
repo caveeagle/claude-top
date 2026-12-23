@@ -4,7 +4,7 @@ A live terminal monitor of Claude Code usage limits and sessions, for all users
 of one machine who share one Claude account.
 
 ```
-claude-top               |
+claude-top                     |
 
 Limit  [████████░░░░░░░░░░░░]  41%   resets in 2h 13m
 Week   [██░░░░░░░░░░░░░░░░░░]  12%   resets in 4d 6h
@@ -54,13 +54,15 @@ Lost sessions disappear 20 minutes after their last report.
 
 ## Install
 
-Requires Python 3 and systemd.
+Requires Python 3.9 or later and systemd.
 
 ```bash
+git clone https://github.com/caveeagle/claude-top.git
+cd claude-top
 sudo install -m 755 claude-top /usr/local/bin/claude-top
 sudo install -m 644 deploy/tmpfiles.conf /etc/tmpfiles.d/claude-top.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/claude-top.conf
-sudo install -m 644 deploy/managed-settings.json /etc/claude-code/managed-settings.d/claude-top.json
+sudo install -D -m 644 deploy/managed-settings.json /etc/claude-code/managed-settings.d/claude-top.json
 ```
 
 The last file enables the status line for all users and overrides a `statusLine`
